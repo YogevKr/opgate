@@ -79,11 +79,15 @@
 # The holder serves only processes that descend from the session's root
 # process (claude, codex, the terminal app) — ancestry is kernel-managed, so
 # a same-user process outside that tree is refused (_opg_in_tree).
+# Before it runs op the holder asks, in a dialog that shows the command and
+# the items: each write, and the first read of each item in the session
+# (OPGATE_CONFIRM=item|write|all|off). Every request goes to an audit log,
+# ~/.local/state/opgate/audit.log (OPGATE_AUDIT_LOG). See _opg_confirm_mode.
 
 # All state lives here rather than at file scope: some agent harnesses
 # (Claude Code) snapshot the shell by dumping functions and exported env, so
 # plain globals set at source time are gone by the time a tool call runs.
-typeset -g OPGATE_VERSION=0.6.3
+typeset -g OPGATE_VERSION=0.7.0
 
 _opg_init() {
     # ${:-} guards throughout: this must survive a sourcing shell that has
@@ -656,6 +660,9 @@ _opg_load() {
         dump="$(_opg_auth_run "$auth" _opg_capture_print _opg_op run --no-masking --env-file="$env_file" -- /usr/bin/env -0)" || rc=$?
     fi
     if (( rc != 0 )); then
+        # A refused confirm dialog is the human's answer, not an outage: no
+        # stale values, and no retry delay that would outlast a second thought.
+        (( rc == 77 )) && return 1
         _opg_retry_record "$profile" "${hash:-}"
         # op said no (or never answered). Yesterday's blob beats a dead boot.
         _opg_stale_read "$profile" && return 0
@@ -1223,6 +1230,276 @@ _opg_file_holders() {
     } | grep -E '^[0-9]+$' | sort -u
 }
 
+# --- confirm dialog and audit log -------------------------------------------
+# One approval covers the whole account for the holder's life, and the desktop
+# app never says which command or item an agent wants. So the holder asks
+# before it runs op, in a dialog that shows the session root, the directory,
+# the command and the items — and records every request in an audit log.
+#
+#   OPGATE_CONFIRM=item   each write, and the first read of each item in this
+#                         session (the default where a dialog can be shown)
+#   OPGATE_CONFIRM=write  each write; reads are silent
+#   OPGATE_CONFIRM=all    each write, read and listing
+#   OPGATE_CONFIRM=off    no dialog; the audit log is the only record
+#
+# No answer within OPGATE_CONFIRM_TIMEOUT seconds (default 60), or no way to
+# ask, is a denial: status 77. OPGATE_CONFIRM_CMD names a program to ask with
+# instead of the macOS dialog; it gets the message as its one argument and
+# allows with status 0. The mode is fixed when the holder starts.
+#
+# This is a visibility aid inside an approved session, not a boundary: the
+# agent runs as you, so it can start a holder with OPGATE_CONFIRM=off or call
+# op itself — but either costs a fresh desktop-app approval, and the first is
+# in the log. Values served from opgate's caches never reach the holder, so a
+# profile asks when it resolves, not on each use.
+
+_opg_confirm_mode() {
+    case "${OPGATE_CONFIRM-}" in
+        off|0|no|none) print off ;;
+        write|item|all) print -r -- "$OPGATE_CONFIRM" ;;
+        '') if [[ -n "${OPGATE_CONFIRM_CMD:-}" || -x /usr/bin/osascript ]]; then print item; else print off; fi ;;
+        *) print all ;;   # an unknown value must not turn the dialog off
+    esac
+}
+
+_opg_audit_path() {
+    case "${OPGATE_AUDIT_LOG-}" in
+        off|0|no|none) return 1 ;;
+        '') print -r -- "${XDG_STATE_HOME:-$HOME/.local/state}/opgate/audit.log" ;;
+        *) print -r -- "$OPGATE_AUDIT_LOG" ;;
+    esac
+}
+
+# time, decision, session root, account, directory, command, items — one line,
+# tab-separated. The command is already redacted; control characters go.
+_opg_audit() {
+    local file="$1" field line="" tab=$'\t'; shift
+    [[ -n "$file" ]] || return 0
+    for field in "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$@"; do
+        line+="${line:+$tab}${field//[[:cntrl:]]/ }"
+    done
+    [[ -e "$file" ]] || ( umask 077; mkdir -p "${file:h}" && : >> "$file" ) 2>/dev/null
+    print -r -- "$line" >> "$file" 2>/dev/null
+    return 0
+}
+
+# "<vault>/<item>" of an op:// reference; empty when it names no item.
+_opg_ref_item() {
+    local rest="${1#op://}" vault item
+    [[ "$1" == op://* && "$rest" == */* ]] || return 1
+    vault="${rest%%/*}"; rest="${rest#*/}"; item="${${rest%%/*}%%\?*}"
+    [[ -n "$vault" && -n "$item" ]] || return 1
+    print -r -- "$vault/$item"
+}
+
+# What one validated request touches. Sets:
+#   _opg_rq_kind   none | list | read | write
+#   _opg_rq_items  what a read fetches, one "<vault>/<item>" each. When the
+#                  arguments do not name it beyond doubt — an unknown flag, a
+#                  second positional — the whole command line stands in, so a
+#                  doubtful read can only cost one more dialog, never ride an
+#                  earlier answer.
+#   _opg_rq_text   the command line with assignment values removed
+_opg_request_scope() {
+    emulate -L zsh
+    typeset -g _opg_rq_kind=none _opg_rq_text=""
+    typeset -ga _opg_rq_items=()
+    local arg vault="" pos="" npos=0 sure=1 want="" ref i
+    local -a shown=()
+    case "$1 ${2:-}" in
+        'item get'|'document get')
+            _opg_rq_kind=read
+            for arg in "${@:3}"; do
+                if [[ -n "$want" ]]; then [[ "$want" == vault ]] && vault="$arg"; want=""; continue; fi
+                case "$arg" in
+                    --vault) want=vault ;;
+                    --vault=*) vault="${arg#*=}" ;;
+                    --fields|--format|--config|--encoding|--out-file|-o|--file-mode) want=skip ;;
+                    --fields=*|--format=*|--config=*|--encoding=*|--out-file=*|--file-mode=*) ;;
+                    --otp|--reveal|--share-link|--include-archive|--force|-f|--cache|--no-color|--iso-timestamps|--debug) ;;
+                    -*) sure=0 ;;
+                    *) pos="$arg"; (( ++npos )) ;;
+                esac
+            done
+            if (( sure && npos == 1 )) && [[ -z "$want" ]]; then _opg_rq_items=("${vault:-*}/$pos")
+            else _opg_rq_items=("op ${(j: :)${(q-)@}}"); fi
+            ;;
+        'read '*)
+            _opg_rq_kind=read
+            for arg in "${@:2}"; do
+                [[ "$arg" == op://* ]] || continue
+                (( ++npos ))
+                ref="$(_opg_ref_item "$arg")" && _opg_rq_items+=("$ref") || sure=0
+            done
+            (( sure && npos == 1 )) || _opg_rq_items=("op ${(j: :)${(q-)@}}")
+            ;;
+        'run --no-masking')
+            # The profile's references, and any reference inside a longer value.
+            _opg_rq_kind=read
+            if _opg_parse "${3#--env-file=}" 2>/dev/null; then
+                local -a raw=()
+                for (( i = 2; i <= ${#_opg_p_refs}; i += 2 )); do raw+=("${_opg_p_refs[i]}"); done
+                for (( i = 2; i <= ${#_opg_p_lit}; i += 2 )); do
+                    [[ "${_opg_p_lit[i]}" == *op://* ]] && raw+=("op://${${_opg_p_lit[i]#*op://}%%[[:space:]]*}")
+                done
+                for arg in "${raw[@]}"; do
+                    ref="$(_opg_ref_item "$arg")" || ref="$arg"
+                    _opg_rq_items+=("$ref")
+                done
+                _opg_rq_items=("${(@u)_opg_rq_items}")
+            fi
+            (( ${#_opg_rq_items} )) || _opg_rq_items=("${3#--env-file=}")
+            ;;
+        'item list'|'document list'|'vault list'|'vault get') _opg_rq_kind=list ;;
+        'item create'|'item edit'|'item delete'|'item archive'|'item move'|'item copy'|'document create'|'document edit'|'document delete')
+            _opg_rq_kind=write ;;
+    esac
+    # A positional name=value is a field assignment; its value is a secret.
+    for arg in "$@"; do
+        if [[ "$arg" != -* && "$arg" == *=* ]]; then shown+=("${(q-)${arg%%=*}}=[hidden]")
+        else shown+=("${(q-)arg}"); fi
+    done
+    if [[ "$1 ${2:-}" == 'run --no-masking' ]]; then _opg_rq_text="resolve profile ${${${3#--env-file=}:t}%.env}"
+    else _opg_rq_text="op ${(j: :)shown}"; fi
+}
+
+# Ask the human. $1 message, $2 seconds, $3 asker program or empty. Bounded:
+# an asker that never returns must not take the holder with it.
+_opg_confirm_ask() {
+    emulate -L zsh
+    setopt local_options no_monitor no_notify
+    local msg="$1" tmo="$2" asker="$3" apid waited=0
+    if [[ -n "$asker" ]]; then
+        [[ -x "$asker" ]] || return 1
+        "$asker" "$msg" </dev/null >/dev/null 2>&1 &
+    elif [[ -x /usr/bin/osascript ]]; then
+        # The message is an argument, never script text. Deny is the default
+        # and the cancel button; giving up is a denial too.
+        /usr/bin/osascript \
+            -e 'on run argv' \
+            -e 'set r to display dialog (item 1 of argv) with title "opgate — an agent wants 1Password" buttons {"Deny", "Allow"} default button "Deny" cancel button "Deny" with icon caution giving up after ((item 2 of argv) as integer)' \
+            -e 'if gave up of r then error number -128' \
+            -e 'if button returned of r is not "Allow" then error number -128' \
+            -e 'end run' "$msg" "$tmo" </dev/null >/dev/null 2>&1 &
+    else
+        return 1
+    fi
+    apid=$!
+    while kill -0 $apid 2>/dev/null; do
+        if (( waited >= (tmo + 5) * 5 )); then
+            kill -TERM $apid 2>/dev/null; command sleep 1; kill -KILL $apid 2>/dev/null
+            wait $apid 2>/dev/null; return 1
+        fi
+        command sleep 0.2; (( ++waited ))
+    done
+    wait $apid 2>/dev/null
+}
+
+# REPLY: the dialog text. $1 session root or agent, $2 account, $3 directory,
+# $4 command, $5 kind, $6 1 when stdin input exists, $7 the heading for the
+# items that follow.
+_opg_confirm_note() {
+    local agent="$1" acct="$2" cwd="$3" text="$4" kind="$5" hidden="$6" head="$7"; shift 7
+    typeset -g REPLY="$agent asks for 1Password access."$'\n\n'"Account: ${acct:-default}"$'\n'"Directory: $cwd"$'\n'"Command: $text"
+    (( hidden )) && REPLY+=$'\n'"(Input on stdin is not shown.)"
+    case "$kind" in
+        write) REPLY+=$'\n\n'"This command changes the vault." ;;
+        other) REPLY+=$'\n\n'"opgate does not know this command." ;;
+        read)  if (( $# )); then
+                   REPLY+=$'\n\n'"$head"$'\n'"${(F)${(@)@[1,15]/#/  }}"
+                   (( $# > 15 )) && REPLY+=$'\n'"  and $(( $# - 15 )) more"
+               fi ;;
+    esac
+    return 0
+}
+
+# REPLY: "<name> (pid N)" of the nearest agent among this process's ancestors.
+_opg_guard_agent() {
+    local pid=$$ comm name depth=0
+    local -a agents; agents=(${=OPGATE_AGENTS:-claude codex pi opencode})
+    while (( depth++ < 40 )); do
+        pid="$(/bin/ps -o ppid= -p $pid 2>/dev/null | tr -d ' ')"
+        [[ "$pid" == <-> ]] && (( pid > 1 )) || return 1
+        comm="$(/bin/ps -o comm= -p $pid 2>/dev/null)"
+        name="${${comm##*/}#-}"
+        (( ${agents[(Ie)$name]} )) && { REPLY="$name (pid $pid)"; return 0 }
+    done
+    return 1
+}
+
+# opgate guard -- <op arguments>: the dialog and the log for an op call that
+# does not go through the holder — an agent that runs `op` itself. A shim
+# named op, first on PATH, calls this and then the real op (see the README).
+# Status 0: run op. Status 77: denied. It never runs op, and it asks nothing
+# of a caller with no agent above it, a service-account call, or the holder's
+# own op (which the holder has asked about already). Nothing is remembered
+# between calls: there is no holder to keep it.
+_opg_guard() {
+    emulate -L zsh
+    setopt extended_glob
+    [[ "${1:-}" == -- ]] && shift
+    [[ -z "${OP_SERVICE_ACCOUNT_TOKEN-}" && -z "${OPGATE_HOLDER-}" ]] || return 0
+    case "${1:-}" in
+        ''|--version|--help|-h|help|completion|signout|whoami|update) return 0 ;;
+    esac
+    [[ "$1 ${2:-}" == account\ (list|ls) ]] && return 0
+    local agent mode audit arg file text="" line ref need=0 decision=silent hidden=0 acct="${OP_ACCOUNT:-}" i
+    local ctmo="${OPGATE_CONFIRM_TIMEOUT:-60}"
+    [[ "$ctmo" == <-> ]] && (( ctmo > 0 )) || ctmo=60
+    _opg_guard_agent || return 0
+    agent="$REPLY"
+    mode="$(_opg_confirm_mode)"; audit="$(_opg_audit_path)"
+    for (( i = 1; i <= $#; i++ )); do
+        case "${@[i]}" in --account) acct="${@[i+1]:-}" ;; --account=*) acct="${${@[i]}#*=}" ;; esac
+    done
+    _opg_request_scope "$@"
+    case "$1" in
+        run|inject)
+            # References in the arguments, in the files op will read, and —
+            # for run — in the environment it resolves.
+            _opg_rq_kind=read; _opg_rq_items=()
+            _opg_rq_text="op ${(j: :)${(q-)@}}"
+            for (( i = 1; i <= $#; i++ )); do
+                arg="${@[i]}" file=""
+                [[ "$arg" == -- ]] && break
+                case "$arg" in
+                    --env-file=*|--in-file=*) file="${arg#*=}" ;;
+                    --env-file|--in-file|-i) file="${@[i+1]:-}" ;;
+                esac
+                [[ -n "$file" && -r "$file" ]] && text+="$(<"$file")"$'\n'
+                text+="$arg"$'\n'
+            done
+            [[ "$1" == run ]] && text+="$(command env | command grep 'op://')"$'\n'
+            for line in ${(f)text}; do
+                while [[ "$line" == *op://* ]]; do
+                    line="${line#*op://}"
+                    ref="op://${${line%%[\"\']*}%%[[:space:]]#}"
+                    ref="$(_opg_ref_item "$ref")" || ref="${ref}"
+                    _opg_rq_items+=("$ref")
+                done
+            done
+            _opg_rq_items=("${(@u)_opg_rq_items}")
+            [[ "$1" == inject && " $* " != *" "(-i|--in-file)[" ="]* ]] && hidden=1
+            (( ${#_opg_rq_items} )) || _opg_rq_items=("$_opg_rq_text")
+            ;;
+        *)  [[ "$_opg_rq_kind" == none ]] && _opg_rq_kind=other ;;
+    esac
+    case "$mode:$_opg_rq_kind" in
+        off:*) ;;
+        *:write|*:other|item:read|all:read|all:list) need=1 ;;
+    esac
+    if (( need )); then
+        _opg_confirm_note "$agent" "$acct" "$PWD" "$_opg_rq_text" "$_opg_rq_kind" "$hidden" "This call reads:" "${_opg_rq_items[@]}"
+        if _opg_confirm_ask "$REPLY" "$ctmo" "${OPGATE_CONFIRM_CMD:-}"; then decision=allowed; else decision=denied; fi
+    fi
+    _opg_audit "$audit" "$decision" "$agent, direct op" "$acct" "$PWD" "$_opg_rq_text" "${(j:, :)_opg_rq_items}"
+    if [[ "$decision" == denied ]]; then
+        print -u2 -r -- "opgate: denied — the confirm dialog was refused or got no answer: $_opg_rq_text"
+        return 77
+    fi
+    return 0
+}
+
 _opg_holder_env_allowed() {
     # export evaluates array subscripts; only plain environment names are data.
     [[ "$1" =~ '^[A-Za-z_][A-Za-z0-9_]*$' ]] || return 1
@@ -1279,6 +1556,13 @@ _opg_holder_main() {
     local start=$SECONDS   # a zpty child inherits SECONDS; measure from here
     local -a request_argv envs filtered_envs
     local -A last_seen     # account -> SECONDS of its last op call or keepalive
+    # Fixed at spawn, like oppath: a request cannot choose how it is asked.
+    local confirm="$(_opg_confirm_mode)" asker="${OPGATE_CONFIRM_CMD:-}" audit="$(_opg_audit_path)"
+    local ctmo="${OPGATE_CONFIRM_TIMEOUT:-60}" agent="unknown" need decision dtmo note item key hidden
+    local -A confirmed     # "<account> <vault>/<item>" the human allowed a read of
+    local -a fresh
+    [[ "$ctmo" == <-> ]] && (( ctmo > 0 )) || ctmo=60
+    [[ -n "$root" ]] && agent="${$(/bin/ps -o comm= -p ${root%%-*} 2>/dev/null):t} (pid ${root%%-*})"
     trap - EXIT; trap '' HUP
     _opg_vals=()   # no resolved values idle in a long-lived process
     _opg_holder_close_fds
@@ -1287,7 +1571,9 @@ _opg_holder_main() {
     # wake on its own to check the TTL, the pid file, and the keepalive.
     exec {q}<>"$dir/queue" || exit 1
     print -r -- $$ >| "$dir/pid" || exit 1
-    print -r -- "$(date '+%Y-%m-%d %H:%M:%S') holder $$ started: ttl=${ttl}s keepalive=${keep}s scope=$scope root=${root:-none}"
+    print -r -- "$confirm" >| "$dir/confirm"
+    print -r -- "$(date '+%Y-%m-%d %H:%M:%S') holder $$ started: ttl=${ttl}s keepalive=${keep}s scope=$scope root=${root:-none} confirm=$confirm"
+    _opg_audit "$audit" started "$agent" "" "" "holder $$ scope=$scope confirm=$confirm" ""
     tick=60; (( keep > 0 && keep < tick )) && tick=$keep
     while :; do
         (( ttl > 0 && SECONDS - start > ttl )) && { print -r -- "$(date '+%Y-%m-%d %H:%M:%S') holder $$ exit: session TTL reached"; break }
@@ -1303,7 +1589,7 @@ _opg_holder_main() {
             if (( keep > 0 )); then
                 for acct in ${(k)last_seen}; do
                     (( SECONDS - last_seen[$acct] >= keep )) || continue
-                    OP_ACCOUNT="$acct" "$oppath" whoami >/dev/null 2>&1
+                    OP_ACCOUNT="$acct" OPGATE_HOLDER=1 "$oppath" whoami >/dev/null 2>&1
                     last_seen[$acct]=$SECONDS
                 done
             fi
@@ -1322,6 +1608,7 @@ _opg_holder_main() {
                 : >| "$dir/req-$id/out"
                 print -r -- "opgate: refused — this request does not come from the session that holds the approval (root pid ${root%%-*}); OPGATE_APPROVAL_SCOPE=key serves any caller" >| "$dir/req-$id/err"
                 print -r -- 126 >| "$dir/req-$id/rc.tmp" && mv -f "$dir/req-$id/rc.tmp" "$dir/req-$id/rc"
+                _opg_audit "$audit" refused "$agent" "" "" "request from outside the session tree" ""
                 continue
             fi
         fi
@@ -1331,7 +1618,40 @@ _opg_holder_main() {
             : >| "$dir/req-$id/out"
             print -r -- "opgate: holder rejected the operation${msg:+: ${msg#opgate: }}" >| "$dir/req-$id/err"
             print -r -- 2 >| "$dir/req-$id/rc.tmp" && mv -f "$dir/req-$id/rc.tmp" "$dir/req-$id/rc"
+            _opg_audit "$audit" rejected "$agent" "$acct" "$cwd" "operation outside the holder's set" ""
             continue
+        fi
+        # Ask before op runs: each write, and — in the default mode — the
+        # first read of each item this session. The answer lives in this
+        # process only, so it ends with the holder.
+        _opg_request_scope "${request_argv[@]}"
+        fresh=() need=0 decision=silent
+        for item in "${_opg_rq_items[@]}"; do
+            key="$acct $item"
+            (( ${+confirmed[$key]} )) || fresh+=("$item")
+        done
+        case "$confirm:$_opg_rq_kind" in
+            write:write|item:write|all:write|all:read|all:list) need=1 ;;
+            item:read) if (( ${#fresh} )); then need=1; else decision=repeat; fi ;;
+        esac
+        if (( need )); then
+            hidden=0; [[ -s "$dir/req-$id/in" ]] && hidden=1
+            _opg_confirm_note "$agent" "$acct" "$cwd" "$_opg_rq_text" "$_opg_rq_kind" "$hidden" "First read in this session of:" "${fresh[@]}"
+            note="$REPLY"
+            dtmo=$ctmo; (( tmo > 0 && dtmo > tmo / 2 )) && dtmo=$(( tmo / 2 > 0 ? tmo / 2 : 1 ))
+            if _opg_confirm_ask "$note" "$dtmo" "$asker"; then decision=allowed; else decision=denied; fi
+        fi
+        _opg_audit "$audit" "$decision" "$agent" "$acct" "$cwd" "$_opg_rq_text" "${(j:, :)_opg_rq_items}"
+        # The caller may have given up while the dialog was open.
+        [[ -d "$dir/req-$id" ]] || continue
+        if [[ "$decision" == denied ]]; then
+            : >| "$dir/req-$id/out"
+            print -r -- "opgate: denied — the confirm dialog was refused or got no answer: $_opg_rq_text" >| "$dir/req-$id/err"
+            print -r -- 77 >| "$dir/req-$id/rc.tmp" && mv -f "$dir/req-$id/rc.tmp" "$dir/req-$id/rc"
+            continue
+        fi
+        if [[ "$_opg_rq_kind" == read && "$decision" == allowed ]]; then
+            for item in "${_opg_rq_items[@]}"; do key="$acct $item"; confirmed[$key]=1; done
         fi
         # op runs with the caller's environment, not the holder's: per-call
         # variables (OP_ACCOUNT, the fake's knobs in the test suite) must
@@ -1355,6 +1675,8 @@ _opg_holder_main() {
           local _clear_name
           for _clear_name in ${(k)parameters[(R)*export*]}; do unset "$_clear_name" 2>/dev/null; done
           (( ${#filtered_envs} )) && export "${filtered_envs[@]}" 2>/dev/null
+          # The holder has asked already; an op shim must not ask again.
+          export OPGATE_HOLDER=1
           # op reads a template from stdin only when stdin is a pipe; a regular
           # file is ignored ("provide the item category"). Relayed input goes
           # in through a pipe; empty input stays an empty file, as before.
@@ -1554,9 +1876,9 @@ _opg_approval_line() {
     elif [[ -r "$dir/pid" ]] && pid="$(<"$dir/pid")" && kill -0 "$pid" 2>/dev/null; then
         local scope root; scope="$(<"$dir/scope" 2>/dev/null)"; root="$(<"$dir/root" 2>/dev/null)"
         if [[ "$scope" == tree && -n "$root" ]]; then
-            print -r -- "approval: holder pid $pid for session ${${dir:t}%.holder}, serving the process tree under pid ${root%%-*} ($(/bin/ps -o comm= -p ${root%%-*} 2>/dev/null | sed 's#.*/##'))"
+            print -r -- "approval: holder pid $pid for session ${${dir:t}%.holder}, serving the process tree under pid ${root%%-*} ($(/bin/ps -o comm= -p ${root%%-*} 2>/dev/null | sed 's#.*/##')), confirm $(<"$dir/confirm" 2>/dev/null)"
         else
-            print -r -- "approval: holder pid $pid for session ${${dir:t}%.holder}, serving any caller with this key"
+            print -r -- "approval: holder pid $pid for session ${${dir:t}%.holder}, serving any caller with this key, confirm $(<"$dir/confirm" 2>/dev/null)"
         fi
     else
         print -r -- "approval: holder starts on the first account call (session ${${dir:t}%.holder})"
@@ -1881,6 +2203,14 @@ Account profiles require native approval. Help never requests approval.
 Example: opgate exec --profile agent --backend fnox -- some-tool
 EOF
             ;;
+        guard) cat <<'EOF'
+usage: opgate guard -- <op arguments>
+Ask before an agent runs op itself. For a shim named op, first on PATH.
+Status 0: run op. Status 77: the confirm dialog denied it. Never runs op.
+A caller with no agent above it, and a service-account call, pass silently.
+OPGATE_AGENTS lists the agent process names (default: claude codex pi opencode).
+EOF
+            ;;
         op) cat <<'EOF'
 usage: opgate op --profile <name> -- <op arguments>
 Read or change items/documents, list/read vaults, read a reference, or run whoami.
@@ -1941,6 +2271,7 @@ usage:
   opgate op --profile <name> -- <op arguments>  read or change vault items
   opgate session --profile personal|work -- <command>
                                               approve native account access
+  opgate guard -- <op arguments>               ask before an agent runs op itself
   opgate invalidate                           invalidate all local profile caches
   opgate ls                                   list profiles and native/fnox cache state
   opgate accounts [--format json|table]        list local CLI accounts (no sign-in)
@@ -1974,7 +2305,7 @@ opgate() {
     local cmd="${1:-}"
     # Handle help before any command that could authenticate, mutate, or read values.
     case "$cmd" in
-        ls|list|accounts|account|read|approve|flush|invalidate|init|keychain|version|help)
+        ls|list|accounts|account|read|approve|flush|invalidate|init|keychain|version|help|guard)
             if [[ "${2:-}" == (-h|--help) ]]; then _opg_help "$cmd"; return $?; fi ;;
     esac
     if [[ "$cmd" == keychain && "${3:-}" == (-h|--help) ]]; then _opg_help keychain; return $?; fi
@@ -1989,6 +2320,7 @@ opgate() {
             [[ "${1:-}" == (list|ls) ]] || { _opg_help accounts >&2; return 2; }
             shift; _opg_accounts "$@" ;;
         exec|op|session) shift; _opg_explicit "$cmd" "$@" ;;
+        guard) shift; _opg_guard "$@" ;;
         invalidate) _opg_invalidate ;;
         keychain) shift; _opg_keychain "$@" ;;
         read)     shift; _opg_read "$@" ;;

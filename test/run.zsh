@@ -36,6 +36,7 @@ if [[ -n "${OP_FAKE_STDIN_LOG:-}" ]]; then
     print -r -- "$1 $kind:$first ppid=$PPID" >> "$OP_FAKE_STDIN_LOG"
 fi
 [[ -n "${OP_FAKE_ENV_LOG:-}" ]] && print -r -- "relay=${OP_FAKE_RELAY:-} secret=${OPGATE_TEST_SECRET:-}" >> "$OP_FAKE_ENV_LOG"
+[[ -n "${OP_FAKE_HOLDER_LOG:-}" ]] && print -r -- "holder=${OPGATE_HOLDER:-}" >> "$OP_FAKE_HOLDER_LOG"
 [[ -n "${OP_FAKE_AUTH_LOG:-}" ]] && print -r -- "${OP_SESSION:+SET}:${OP_SESSION_test:+SET}" >> "$OP_FAKE_AUTH_LOG"
 case "$1" in
     run)
@@ -74,6 +75,23 @@ case "$1" in
 esac
 FAKE
 chmod +x "$work/fakebin/op"
+
+# --- fake confirm dialog ---------------------------------------------------
+# The holder asks before writes and first reads. Without this the suite would
+# open the real macOS dialog. The holder fixes its asker at spawn, so the
+# answer comes from a file: absent = allow, "deny", or "hang".
+cat > "$work/fakebin/confirm" <<FAKE
+#!/bin/zsh
+print -r -- "--ask--" >> "$work/confirm.log"
+print -r -- "\$1" >> "$work/confirm.log"
+case "\$(<"$work/confirm.answer" 2>/dev/null)" in
+    deny) exit 1 ;;
+    hang) sleep 60 ;;
+esac
+exit 0
+FAKE
+chmod +x "$work/fakebin/confirm"
+export OPGATE_CONFIRM_CMD="$work/fakebin/confirm" OPGATE_AUDIT_LOG="$work/audit.log"
 
 # --- fake security ---------------------------------------------------------
 # One file per <service>/<account> under $KC_STORE, so the suite runs on Linux
@@ -807,6 +825,165 @@ i=0; while ! grep -q '^rc=' "$orphan_out" 2>/dev/null && (( i++ < 80 )); do slee
 t 'OPGATE_APPROVAL_SCOPE=key serves an orphan' 'rc=0' "$(grep '^rc=' "$orphan_out")"
 t 'key scope is recorded' key "$(<"$holder_dir/scope")"
 zsh -c "source '$root/opgate.zsh'; opgate flush --session" </dev/null
+
+# --- confirm dialog and audit log ------------------------------------------
+# The holder asks before each write and before the first read of each item in
+# a session, and records every request. Each call is a separate shell.
+asks() { grep -c '^--ask--$' "$work/confirm.log" 2>/dev/null || print 0 }
+og() { zsh -c "source '$root/opgate.zsh'; $1" </dev/null }
+: >| "$work/confirm.log"; : >| "$work/audit.log"; rm -f "$work/confirm.answer"
+t 'default confirm mode asks per item' item "$(unset OPGATE_CONFIRM; _opg_confirm_mode)"
+t 'unknown confirm mode does not turn the dialog off' all "$(OPGATE_CONFIRM=wirte _opg_confirm_mode)"
+t 'first read of an item asks' 'item-ok 1' "$(og 'opgate op --profile approval -- item get secret1 --vault V' 2>/dev/null) $(asks)"
+[[ "$(<"$work/confirm.log")" == *"First read in this session of:"*"V/secret1"* ]] && t 'dialog names the item' yes yes || t 'dialog names the item' yes no
+[[ "$(<"$work/confirm.log")" == *"Command: op item get secret1 --vault V"* ]] && t 'dialog shows the command' yes yes || t 'dialog shows the command' yes no
+og 'opgate op --profile approval -- item get secret1 --vault V' >/dev/null
+t 'second read of the item is silent' 1 "$(asks)"
+og 'opgate op --profile approval -- read op://V/secret1/password' >/dev/null
+t 'a reference to the same item is silent' 1 "$(asks)"
+og 'opgate op --profile approval -- item get secret2 --vault V' >/dev/null
+t 'another item asks' 2 "$(asks)"
+og 'opgate op --profile approval -- item get secret1 --vault Other' >/dev/null
+t 'same name in another vault asks' 3 "$(asks)"
+og 'opgate op --profile approval -- item list' >/dev/null
+t 'a listing is silent' 3 "$(asks)"
+og 'opgate op --profile approval -- item edit secret1 password=hunter2' >/dev/null
+og 'opgate op --profile approval -- item edit secret1 password=hunter2' >/dev/null
+t 'every write asks' 5 "$(asks)"
+[[ "$(<"$work/confirm.log")" == *"password=[hidden]"*"This command changes the vault."* ]] && t 'dialog marks a write' yes yes || t 'dialog marks a write' yes no
+grep -q hunter2 "$work/confirm.log" "$work/audit.log" && t 'assignment values stay out of dialog and log' absent present || t 'assignment values stay out of dialog and log' absent absent
+# A denial fails the call, never reaches op, and is not remembered.
+print deny >| "$work/confirm.answer"
+before_ops="$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+holder_rc=0; out="$(og 'opgate op --profile approval -- item get secret3' 2>&1)" || holder_rc=$?
+t 'denied read returns 77' 77 "$holder_rc"
+[[ "$out" == *"opgate: denied"* ]] && t 'denial names the cause' yes yes || t 'denial names the cause' yes "no ($out)"
+t 'denied request never reaches op' "$before_ops" "$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+rm -f "$work/confirm.answer"
+before_asks="$(asks)"
+t 'a denied item asks again' 'item-ok' "$(og 'opgate op --profile approval -- item get secret3' 2>/dev/null)"
+t 'a denied item is not remembered' "$(( before_asks + 1 ))" "$(asks)"
+# A profile asks when it resolves, with every item it references. A denied
+# resolve is an answer, not an outage: no retry delay follows it.
+print -r -- '# opgate:account test.1password.com' > "$work/profiles/confirmp.env"
+print -r -- 'ONE=op://vault-a/item-a/field' >> "$work/profiles/confirmp.env"
+print -r -- 'TWO="op://vault-b/item b/field"' >> "$work/profiles/confirmp.env"
+print deny >| "$work/confirm.answer"
+holder_rc=0; og 'opgate exec --profile confirmp -- /usr/bin/true' >/dev/null 2>&1 || holder_rc=$?
+[[ $holder_rc -ne 0 ]] && t 'denied profile resolve fails' yes yes || t 'denied profile resolve fails' yes no
+rm -f "$work/confirm.answer"
+before_asks="$(asks)"
+t 'resolve right after a denial is not delayed' 'resolved:ONE' "$(og 'opgate exec --profile confirmp -- /bin/sh -c "printf %s \$ONE"' 2>/dev/null)"
+t 'profile resolve asks once' "$(( before_asks + 1 ))" "$(asks)"
+[[ "$(<"$work/confirm.log")" == *"Command: resolve profile confirmp"*"vault-a/item-a"*"vault-b/item b"* ]] && t 'dialog lists the profile items' yes yes || t 'dialog lists the profile items' yes no
+og 'opgate op --profile approval -- item get item-a --vault vault-a' >/dev/null
+t 'an item allowed through a profile is silent' "$(( before_asks + 1 ))" "$(asks)"
+# The audit log: one tab-separated line per request, seven fields.
+for decision in started allowed repeat silent denied; do
+    t "audit log records $decision" yes "$(awk -F'\t' -v d="$decision" '$2 == d { f = 1 } END { print (f ? "yes" : "no") }' "$work/audit.log")"
+done
+t 'audit lines have seven fields' 7 "$(awk -F'\t' '$2 == "allowed" { print NF; exit }' "$work/audit.log")"
+t 'audit log is private' 600 "$(zmodload -F zsh/stat b:zstat; zstat +mode -o "$work/audit.log" | tail -c 4)"
+[[ "$(og 'opgate ls' | tail -1)" == *", confirm item" ]] && t 'ls reports the confirm mode' yes yes || t 'ls reports the confirm mode' yes no
+og 'opgate flush --session'
+# The other modes. The mode is fixed when the holder starts.
+before_asks="$(asks)"
+OPGATE_CONFIRM=write og 'opgate op --profile approval -- item get w1' >/dev/null
+t 'write mode: reads are silent' "$before_asks" "$(asks)"
+OPGATE_CONFIRM=item og 'opgate op --profile approval -- item edit w1 a=b' >/dev/null
+t 'write mode: writes ask, and a request cannot change the mode' "$(( before_asks + 1 ))" "$(asks)"
+OPGATE_CONFIRM=off og 'opgate op --profile approval -- item get w2' >/dev/null
+t 'a request cannot turn the dialog off' write "$(<"$holder_dir/confirm")"
+og 'opgate flush --session'
+before_asks="$(asks)"
+OPGATE_CONFIRM=off og 'opgate op --profile approval -- item edit w1 a=b' >/dev/null
+t 'off mode: nothing asks' "$before_asks" "$(asks)"
+og 'opgate flush --session'
+OPGATE_CONFIRM=all og 'opgate op --profile approval -- item list' >/dev/null
+OPGATE_CONFIRM=all og 'opgate op --profile approval -- item get w1' >/dev/null
+OPGATE_CONFIRM=all og 'opgate op --profile approval -- item get w1' >/dev/null
+t 'all mode: listings and repeat reads ask' "$(( before_asks + 3 ))" "$(asks)"
+og 'opgate flush --session'
+# An asker that never answers is a denial, and the holder moves on.
+print hang >| "$work/confirm.answer"
+holder_rc=0; OPGATE_CONFIRM_TIMEOUT=1 og 'opgate op --profile approval -- item get h1' >/dev/null 2>&1 || holder_rc=$?
+t 'unanswered dialog is a denial' 77 "$holder_rc"
+rm -f "$work/confirm.answer"
+t 'holder answers after an unanswered dialog' item-ok "$(og 'opgate op --profile approval -- item get h1' 2>/dev/null)"
+og 'opgate flush --session'
+holder_rc=0; OPGATE_CONFIRM_CMD="$work/fakebin/missing" og 'opgate op --profile approval -- item get m1' >/dev/null 2>&1 || holder_rc=$?
+t 'no way to ask is a denial' 77 "$holder_rc"
+og 'opgate flush --session'
+# A read whose arguments do not name one item beyond doubt is keyed by the
+# whole command, so it cannot ride an earlier answer.
+scope() { _opg_request_scope "$@"; print -r -- "$_opg_rq_kind:${(j:|:)_opg_rq_items}" }
+t 'scope: item with vault' 'read:V/x' "$(scope item get x --vault V --fields password)"
+t 'scope: item without vault' 'read:*/x' "$(scope item get x)"
+t 'scope: unknown flag keys the whole command' 'read:op item get --newflag allowed secret' "$(scope item get --newflag allowed secret)"
+t 'scope: two positionals key the whole command' 'read:op item get a b' "$(scope item get a b)"
+t 'scope: reference' 'read:V/my item' "$(scope read 'op://V/my item/field?attribute=otp')"
+t 'scope: reference without an item keys the whole command' 'read:op read op://V' "$(scope read op://V)"
+t 'scope: write' 'write:' "$(scope item delete x)"
+t 'scope: listing' 'list:' "$(scope vault list)"
+
+# --- opgate guard ----------------------------------------------------------
+# The same dialog and log for an op call that does not use the holder: an
+# agent that runs op itself, through a shim. "zsh" stands in for the agent;
+# the default list would match the agent that may be running this suite.
+export OPGATE_AGENTS=zsh
+gd() { local rc=0; zsh -c "source '$root/opgate.zsh'; opgate guard -- \"\$@\"" -- "$@" </dev/null 2>/dev/null || rc=$?; print -r -- "$rc" }
+rm -f "$work/confirm.answer"; before_asks="$(asks)"
+t 'guard: a direct read asks' "0 $(( before_asks + 1 ))" "$(gd item get g1 --vault V) $(asks)"
+[[ "$(tail -12 "$work/confirm.log")" == *"zsh (pid "*"This call reads:"*"V/g1"* ]] && t 'guard: dialog names agent and item' yes yes || t 'guard: dialog names agent and item' yes no
+t 'guard: nothing is remembered between calls' "0 $(( before_asks + 2 ))" "$(gd item get g1 --vault V) $(asks)"
+[[ "$(tail -1 "$work/audit.log")" == *$'\t'"allowed"$'\t'"zsh (pid "*", direct op"$'\t'* ]] && t 'guard: audit line marks a direct call' yes yes || t 'guard: audit line marks a direct call' yes no
+before_asks="$(asks)"
+t 'guard: no agent above passes' 0 "$(OPGATE_AGENTS=no-such-agent gd item get g1)"
+t 'guard: service-account call passes' 0 "$(OP_SERVICE_ACCOUNT_TOKEN=x gd item get g1)"
+t "guard: the holder's own op passes" 0 "$(OPGATE_HOLDER=1 gd item edit g1 a=b)"
+t 'guard: version passes' 0 "$(gd --version)"
+t 'guard: whoami passes' 0 "$(gd whoami)"
+t 'guard: a listing passes' 0 "$(gd item list)"
+t 'guard: write mode lets a read pass' 0 "$(OPGATE_CONFIRM=write gd item get g1)"
+t 'guard: off mode lets a write pass' 0 "$(OPGATE_CONFIRM=off gd item edit g1 a=b)"
+t 'guard: none of these asked' "$before_asks" "$(asks)"
+t 'guard: unknown command asks' "0 $(( before_asks + 1 ))" "$(gd vault create v2) $(asks)"
+[[ "$(tail -8 "$work/confirm.log")" == *"opgate does not know this command."* ]] && t 'guard: dialog marks an unknown command' yes yes || t 'guard: dialog marks an unknown command' yes no
+print -r -- 'X="op://vault-r/item r/field"' > "$work/guard.env"
+t 'guard: run asks' "0 $(( before_asks + 2 ))" "$(gd run --env-file="$work/guard.env" -- /usr/bin/true) $(asks)"
+[[ "$(tail -9 "$work/confirm.log")" == *"vault-r/item r"* ]] && t 'guard: run lists the file references' yes yes || t 'guard: run lists the file references' yes no
+GUARD_REF=op://vault-e/item-e/field gd run -- /usr/bin/true >/dev/null
+[[ "$(tail -9 "$work/confirm.log")" == *"vault-e/item-e"* ]] && t 'guard: run lists the environment references' yes yes || t 'guard: run lists the environment references' yes no
+gd inject >/dev/null
+[[ "$(tail -8 "$work/confirm.log")" == *"(Input on stdin is not shown.)"* ]] && t 'guard: inject from stdin says so' yes yes || t 'guard: inject from stdin says so' yes no
+print deny >| "$work/confirm.answer"
+t 'guard: denial returns 77' 77 "$(gd item get g2)"
+# The shim from the README, end to end: op runs after Allow, not after Deny.
+mkdir -p "$work/shimbin"
+cat > "$work/shimbin/op" <<SHIM
+#!/bin/sh
+real="$work/fakebin/op"
+if [ -z "\${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -z "\${OPGATE_HOLDER:-}" ]; then
+    zsh "$root/bin/opgate" guard -- "\$@"
+    [ \$? -eq 77 ] && exit 77
+fi
+exec "\$real" "\$@"
+SHIM
+chmod +x "$work/shimbin/op"
+before_ops="$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+holder_rc=0; "$work/shimbin/op" item get s1 </dev/null >/dev/null 2>&1 || holder_rc=$?
+t 'shim: denied call exits 77' 77 "$holder_rc"
+t 'shim: denied call never reaches op' "$before_ops" "$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+rm -f "$work/confirm.answer"
+t 'shim: allowed call runs op' item-ok "$("$work/shimbin/op" item get s1 </dev/null 2>/dev/null)"
+# Through the holder the shim must not ask a second time: the holder marks its op.
+export OP_FAKE_HOLDER_LOG="$work/holder-mark.log"
+before_asks="$(asks)"
+PATH="$work/shimbin:$PATH" og 'opgate op --profile approval -- item get s9 --vault V' >/dev/null
+t 'holder marks its own op call' 'holder=1' "$(tail -1 "$work/holder-mark.log")"
+t 'holder call through the shim asks once' "$(( before_asks + 1 ))" "$(asks)"
+og 'opgate flush --session'
+unset OPGATE_AGENTS OP_FAKE_HOLDER_LOG
 unset OP_FAKE_STDIN_LOG OP_FAKE_ENV_LOG OP_FAKE_RELAY OPGATE_TEST_SECRET OPGATE_APPROVAL_KEEPALIVE
 
 print

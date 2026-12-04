@@ -152,6 +152,9 @@ agent session reuses the approval.
 - Version 0.6.2 uses a separate holder protocol directory. Existing holders
   remain with their original session until it ends. After upgrading, run
   `opgate flush --session` to stop both old and new holders for that session.
+- Version 0.7.0 adds the confirm dialog and the audit log. A running holder
+  keeps its old code and asks nothing; run `opgate flush --session` after
+  upgrading.
 - Version 0.6.3 gives a relayed stdin template to `op` through a pipe:
   `op item create -` ignores a template on a regular-file stdin. A running
   holder keeps its old code; run `opgate flush --session` after upgrading.
@@ -174,8 +177,110 @@ root. `opgate ls` names the root the holder serves.
 
 Exposure that remains: anything inside the tree, the agent itself and every
 child it starts, can run allowed `op` operations on the approved account for
-the holder's life. That is the whole account, not one scoped vault. Agents
-that only need a service account should keep using one.
+the holder's life. That is the whole account, not one scoped vault. The
+confirm dialog below shows you each write and each new item; agents that only
+need a service account should keep using one.
+
+### Confirm dialog and audit log
+
+One approval covers the whole account for the holder's life, and the desktop
+app never says which command or item an agent wants. So the holder asks before
+it runs `op`. The dialog names the session root (`claude`, `codex`), the
+directory, the command, and the items:
+
+```text
+claude (pid 30828) asks for 1Password access.
+
+Account: my.1password.com
+Directory: /Users/me/repos/infra
+Command: op item get 'Datadog API' --vault Work
+
+First read in this session of:
+  Work/Datadog API
+                                        [ Deny ]  [ Allow ]
+```
+
+| `OPGATE_CONFIRM` | The dialog shows for |
+| --- | --- |
+| `item` (default on macOS) | each write, and the first read of each item in the session |
+| `write` | each write; reads are silent |
+| `all` | each write, read, and listing |
+| `off` | nothing; the audit log is the only record |
+
+- An item is `<vault>/<item>`, taken from `op item get`, `op document get`,
+  `op read`, or the `op://` references of a profile. A profile asks when it
+  resolves, with every item it references in one dialog.
+- An allowed read is remembered in the holder's memory, so it ends with the
+  holder: `opgate flush --session`, the session end, or the 12h TTL. A denial
+  is never remembered. A read that does not name one item beyond doubt (an
+  unknown flag, a second positional argument) is remembered by its whole
+  command line, so it cannot ride an earlier answer.
+- Deny is the default button. No answer within `OPGATE_CONFIRM_TIMEOUT`
+  seconds (default 60), or no way to show a dialog, is a denial. A denied
+  call exits with status 77 and never reaches `op`. A denied profile resolve
+  serves no stale values and starts no retry delay.
+- Values after `=` in a field assignment (`password=...`) are not shown and
+  not logged. A template on stdin is not shown.
+- `OPGATE_CONFIRM_CMD` names a program to ask with instead of the macOS
+  dialog. It gets the message as its one argument and allows with status 0.
+  Without it and without `/usr/bin/osascript`, the default mode is `off`.
+- The mode is fixed when the holder starts. `opgate ls` reports it.
+
+Every holder request is also written to an audit log, one tab-separated line:
+time, decision, session root, account, directory, command, items.
+
+```text
+2026-12-04T13:16:12+0200  allowed  claude (pid 30828)  my.1password.com  /Users/me/repos/infra  op item get 'Datadog API' --vault Work  Work/Datadog API
+```
+
+Decisions are `allowed` and `denied` (the dialog), `repeat` (an item allowed
+earlier), `silent` (the mode did not ask), `refused` (outside the session
+tree), `rejected` (outside the operation allowlist), and `started` (a new
+holder and its mode). The log is `~/.local/state/opgate/audit.log`
+(`$XDG_STATE_HOME` is honored), mode 0600. `OPGATE_AUDIT_LOG` sets another
+path; `off` disables it.
+
+#### An agent that runs `op` itself
+
+The holder sees only calls that go through opgate. For a bare `op` call,
+`opgate guard -- <op arguments>` shows the same dialog and writes the same
+log line, then exits 0 (run `op`) or 77 (denied). It never runs `op`. Put a
+shim named `op` before the real one on `PATH`:
+
+```sh
+#!/bin/sh
+real=/opt/homebrew/bin/op
+if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -z "${OPGATE_HOLDER:-}" ]; then
+    opgate guard -- "$@"
+    [ $? -eq 77 ] && exit 77
+fi
+exec "$real" "$@"
+```
+
+- The guard asks only when an agent is among the caller's ancestors.
+  `OPGATE_AGENTS` lists the process names (default `claude codex pi
+  opencode`). Your own shells pass silently, with no log line.
+- Service-account calls pass. So does the holder's own `op`, which the holder
+  has asked about already (`OPGATE_HOLDER`).
+- `op run` and `op inject` list the references in the arguments, in
+  `--env-file` and `--in-file` files, and (for `run`) in the environment. A
+  command opgate does not know asks in every mode but `off`.
+- Nothing is remembered between calls: there is no holder to keep it. Each
+  direct read asks, and 1Password asks for its own approval after that.
+- The shim blocks only on status 77. If `opgate` is missing or older than
+  0.7.0, `op` still runs.
+
+What this does not cover:
+
+- It is a visibility aid inside an approved session, not a boundary. The
+  agent runs as you: it can start a holder with `OPGATE_CONFIRM=off`, or call
+  the real `op` by its full path, past any shim. Either costs a fresh
+  desktop-app approval, and a new holder and its mode are in the log.
+- Values served from opgate's caches never reach the holder. With the
+  persistent tier on, a later session can use a profile with no dialog.
+- Service-account profiles and shells with a terminal on stdin do not use the
+  holder, so they get no dialog and no log line.
+- An agent that controls the screen can click Allow. It cannot pass Touch ID.
 
 ## fnox backend
 
@@ -329,6 +434,7 @@ requests/day. With opgate's caching you will use a few dozen.
 opgate exec --profile <name> [--backend native|fnox] -- <command>
 opgate op --profile <name> -- <op arguments>
 opgate session --profile personal|work -- <command>
+opgate guard -- <op arguments>              ask before an agent runs op itself
 opgate invalidate                          invalidate local caches after a vault change
 opgate <profile> [--] <command> [args...]   run command with the profile's secrets
 opgate ls                                   profiles, source, cache state
@@ -349,7 +455,7 @@ and `ls` tells you a reference resolves without putting the value on a terminal.
 Sourcing the plugin also defines `op<profile>` functions (`opagents`,
 `oppersonal`, ...) for each profile — skipped silently if the name would
 shadow an existing command. Profile names `ls`, `list`, `read`, `approve`,
-`flush`, `init`, `keychain`, `exec`, `op`, `session`, `accounts`, `account`, `invalidate`, `help`, and
+`flush`, `init`, `keychain`, `exec`, `op`, `session`, `guard`, `accounts`, `account`, `invalidate`, `help`, and
 `version` are reserved.
 
 ## How the caching works
