@@ -1395,6 +1395,111 @@ _opg_confirm_ask() {
     wait $apid 2>/dev/null
 }
 
+# REPLY: the dialog text. $1 session root or agent, $2 account, $3 directory,
+# $4 command, $5 kind, $6 1 when stdin input exists, $7 the heading for the
+# items that follow.
+_opg_confirm_note() {
+    local agent="$1" acct="$2" cwd="$3" text="$4" kind="$5" hidden="$6" head="$7"; shift 7
+    typeset -g REPLY="$agent asks for 1Password access."$'\n\n'"Account: ${acct:-default}"$'\n'"Directory: $cwd"$'\n'"Command: $text"
+    (( hidden )) && REPLY+=$'\n'"(Input on stdin is not shown.)"
+    case "$kind" in
+        write) REPLY+=$'\n\n'"This command changes the vault." ;;
+        other) REPLY+=$'\n\n'"opgate does not know this command." ;;
+        read)  if (( $# )); then
+                   REPLY+=$'\n\n'"$head"$'\n'"${(F)${(@)@[1,15]/#/  }}"
+                   (( $# > 15 )) && REPLY+=$'\n'"  and $(( $# - 15 )) more"
+               fi ;;
+    esac
+    return 0
+}
+
+# REPLY: "<name> (pid N)" of the nearest agent among this process's ancestors.
+_opg_guard_agent() {
+    local pid=$$ comm name depth=0
+    local -a agents; agents=(${=OPGATE_AGENTS:-claude codex pi opencode})
+    while (( depth++ < 40 )); do
+        pid="$(/bin/ps -o ppid= -p $pid 2>/dev/null | tr -d ' ')"
+        [[ "$pid" == <-> ]] && (( pid > 1 )) || return 1
+        comm="$(/bin/ps -o comm= -p $pid 2>/dev/null)"
+        name="${${comm##*/}#-}"
+        (( ${agents[(Ie)$name]} )) && { REPLY="$name (pid $pid)"; return 0 }
+    done
+    return 1
+}
+
+# opgate guard -- <op arguments>: the dialog and the log for an op call that
+# does not go through the holder — an agent that runs `op` itself. A shim
+# named op, first on PATH, calls this and then the real op (see the README).
+# Status 0: run op. Status 77: denied. It never runs op, and it asks nothing
+# of a caller with no agent above it, a service-account call, or the holder's
+# own op (which the holder has asked about already). Nothing is remembered
+# between calls: there is no holder to keep it.
+_opg_guard() {
+    emulate -L zsh
+    setopt extended_glob
+    [[ "${1:-}" == -- ]] && shift
+    [[ -z "${OP_SERVICE_ACCOUNT_TOKEN-}" && -z "${OPGATE_HOLDER-}" ]] || return 0
+    case "${1:-}" in
+        ''|--version|--help|-h|help|completion|signout|whoami|update) return 0 ;;
+    esac
+    [[ "$1 ${2:-}" == account\ (list|ls) ]] && return 0
+    local agent mode audit arg file text="" line ref need=0 decision=silent hidden=0 acct="${OP_ACCOUNT:-}" i
+    local ctmo="${OPGATE_CONFIRM_TIMEOUT:-60}"
+    [[ "$ctmo" == <-> ]] && (( ctmo > 0 )) || ctmo=60
+    _opg_guard_agent || return 0
+    agent="$REPLY"
+    mode="$(_opg_confirm_mode)"; audit="$(_opg_audit_path)"
+    for (( i = 1; i <= $#; i++ )); do
+        case "${@[i]}" in --account) acct="${@[i+1]:-}" ;; --account=*) acct="${${@[i]}#*=}" ;; esac
+    done
+    _opg_request_scope "$@"
+    case "$1" in
+        run|inject)
+            # References in the arguments, in the files op will read, and —
+            # for run — in the environment it resolves.
+            _opg_rq_kind=read; _opg_rq_items=()
+            _opg_rq_text="op ${(j: :)${(q-)@}}"
+            for (( i = 1; i <= $#; i++ )); do
+                arg="${@[i]}" file=""
+                [[ "$arg" == -- ]] && break
+                case "$arg" in
+                    --env-file=*|--in-file=*) file="${arg#*=}" ;;
+                    --env-file|--in-file|-i) file="${@[i+1]:-}" ;;
+                esac
+                [[ -n "$file" && -r "$file" ]] && text+="$(<"$file")"$'\n'
+                text+="$arg"$'\n'
+            done
+            [[ "$1" == run ]] && text+="$(command env | command grep 'op://')"$'\n'
+            for line in ${(f)text}; do
+                while [[ "$line" == *op://* ]]; do
+                    line="${line#*op://}"
+                    ref="op://${${line%%[\"\']*}%%[[:space:]]#}"
+                    ref="$(_opg_ref_item "$ref")" || ref="${ref}"
+                    _opg_rq_items+=("$ref")
+                done
+            done
+            _opg_rq_items=("${(@u)_opg_rq_items}")
+            [[ "$1" == inject && " $* " != *" "(-i|--in-file)[" ="]* ]] && hidden=1
+            (( ${#_opg_rq_items} )) || _opg_rq_items=("$_opg_rq_text")
+            ;;
+        *)  [[ "$_opg_rq_kind" == none ]] && _opg_rq_kind=other ;;
+    esac
+    case "$mode:$_opg_rq_kind" in
+        off:*) ;;
+        *:write|*:other|item:read|all:read|all:list) need=1 ;;
+    esac
+    if (( need )); then
+        _opg_confirm_note "$agent" "$acct" "$PWD" "$_opg_rq_text" "$_opg_rq_kind" "$hidden" "This call reads:" "${_opg_rq_items[@]}"
+        if _opg_confirm_ask "$REPLY" "$ctmo" "${OPGATE_CONFIRM_CMD:-}"; then decision=allowed; else decision=denied; fi
+    fi
+    _opg_audit "$audit" "$decision" "$agent, direct op" "$acct" "$PWD" "$_opg_rq_text" "${(j:, :)_opg_rq_items}"
+    if [[ "$decision" == denied ]]; then
+        print -u2 -r -- "opgate: denied — the confirm dialog was refused or got no answer: $_opg_rq_text"
+        return 77
+    fi
+    return 0
+}
+
 _opg_holder_env_allowed() {
     # export evaluates array subscripts; only plain environment names are data.
     [[ "$1" =~ '^[A-Za-z_][A-Za-z0-9_]*$' ]] || return 1
@@ -1453,7 +1558,7 @@ _opg_holder_main() {
     local -A last_seen     # account -> SECONDS of its last op call or keepalive
     # Fixed at spawn, like oppath: a request cannot choose how it is asked.
     local confirm="$(_opg_confirm_mode)" asker="${OPGATE_CONFIRM_CMD:-}" audit="$(_opg_audit_path)"
-    local ctmo="${OPGATE_CONFIRM_TIMEOUT:-60}" agent="unknown" need decision dtmo note item key
+    local ctmo="${OPGATE_CONFIRM_TIMEOUT:-60}" agent="unknown" need decision dtmo note item key hidden
     local -A confirmed     # "<account> <vault>/<item>" the human allowed a read of
     local -a fresh
     [[ "$ctmo" == <-> ]] && (( ctmo > 0 )) || ctmo=60
@@ -1484,7 +1589,7 @@ _opg_holder_main() {
             if (( keep > 0 )); then
                 for acct in ${(k)last_seen}; do
                     (( SECONDS - last_seen[$acct] >= keep )) || continue
-                    OP_ACCOUNT="$acct" "$oppath" whoami >/dev/null 2>&1
+                    OP_ACCOUNT="$acct" OPGATE_HOLDER=1 "$oppath" whoami >/dev/null 2>&1
                     last_seen[$acct]=$SECONDS
                 done
             fi
@@ -1530,25 +1635,9 @@ _opg_holder_main() {
             item:read) if (( ${#fresh} )); then need=1; else decision=repeat; fi ;;
         esac
         if (( need )); then
-            note="$agent asks for 1Password access."$'
-
-'"Account: ${acct:-default}"$'
-'"Directory: $cwd"$'
-'"Command: $_opg_rq_text"
-            [[ -s "$dir/req-$id/in" ]] && note+=$'
-'"(Input on stdin is not shown.)"
-            case "$_opg_rq_kind" in
-                write) note+=$'
-
-'"This command changes the vault." ;;
-                read)  if (( ${#fresh} )); then note+=$'
-
-'"First read in this session of:"$'
-'"${(F)${(@)fresh[1,15]/#/  }}"
-                           (( ${#fresh} > 15 )) && note+=$'
-'"  and $(( ${#fresh} - 15 )) more"
-                       fi ;;
-            esac
+            hidden=0; [[ -s "$dir/req-$id/in" ]] && hidden=1
+            _opg_confirm_note "$agent" "$acct" "$cwd" "$_opg_rq_text" "$_opg_rq_kind" "$hidden" "First read in this session of:" "${fresh[@]}"
+            note="$REPLY"
             dtmo=$ctmo; (( tmo > 0 && dtmo > tmo / 2 )) && dtmo=$(( tmo / 2 > 0 ? tmo / 2 : 1 ))
             if _opg_confirm_ask "$note" "$dtmo" "$asker"; then decision=allowed; else decision=denied; fi
         fi
@@ -1586,6 +1675,8 @@ _opg_holder_main() {
           local _clear_name
           for _clear_name in ${(k)parameters[(R)*export*]}; do unset "$_clear_name" 2>/dev/null; done
           (( ${#filtered_envs} )) && export "${filtered_envs[@]}" 2>/dev/null
+          # The holder has asked already; an op shim must not ask again.
+          export OPGATE_HOLDER=1
           # op reads a template from stdin only when stdin is a pipe; a regular
           # file is ignored ("provide the item category"). Relayed input goes
           # in through a pipe; empty input stays an empty file, as before.
@@ -2112,6 +2203,14 @@ Account profiles require native approval. Help never requests approval.
 Example: opgate exec --profile agent --backend fnox -- some-tool
 EOF
             ;;
+        guard) cat <<'EOF'
+usage: opgate guard -- <op arguments>
+Ask before an agent runs op itself. For a shim named op, first on PATH.
+Status 0: run op. Status 77: the confirm dialog denied it. Never runs op.
+A caller with no agent above it, and a service-account call, pass silently.
+OPGATE_AGENTS lists the agent process names (default: claude codex pi opencode).
+EOF
+            ;;
         op) cat <<'EOF'
 usage: opgate op --profile <name> -- <op arguments>
 Read or change items/documents, list/read vaults, read a reference, or run whoami.
@@ -2172,6 +2271,7 @@ usage:
   opgate op --profile <name> -- <op arguments>  read or change vault items
   opgate session --profile personal|work -- <command>
                                               approve native account access
+  opgate guard -- <op arguments>               ask before an agent runs op itself
   opgate invalidate                           invalidate all local profile caches
   opgate ls                                   list profiles and native/fnox cache state
   opgate accounts [--format json|table]        list local CLI accounts (no sign-in)
@@ -2205,7 +2305,7 @@ opgate() {
     local cmd="${1:-}"
     # Handle help before any command that could authenticate, mutate, or read values.
     case "$cmd" in
-        ls|list|accounts|account|read|approve|flush|invalidate|init|keychain|version|help)
+        ls|list|accounts|account|read|approve|flush|invalidate|init|keychain|version|help|guard)
             if [[ "${2:-}" == (-h|--help) ]]; then _opg_help "$cmd"; return $?; fi ;;
     esac
     if [[ "$cmd" == keychain && "${3:-}" == (-h|--help) ]]; then _opg_help keychain; return $?; fi
@@ -2220,6 +2320,7 @@ opgate() {
             [[ "${1:-}" == (list|ls) ]] || { _opg_help accounts >&2; return 2; }
             shift; _opg_accounts "$@" ;;
         exec|op|session) shift; _opg_explicit "$cmd" "$@" ;;
+        guard) shift; _opg_guard "$@" ;;
         invalidate) _opg_invalidate ;;
         keychain) shift; _opg_keychain "$@" ;;
         read)     shift; _opg_read "$@" ;;

@@ -36,6 +36,7 @@ if [[ -n "${OP_FAKE_STDIN_LOG:-}" ]]; then
     print -r -- "$1 $kind:$first ppid=$PPID" >> "$OP_FAKE_STDIN_LOG"
 fi
 [[ -n "${OP_FAKE_ENV_LOG:-}" ]] && print -r -- "relay=${OP_FAKE_RELAY:-} secret=${OPGATE_TEST_SECRET:-}" >> "$OP_FAKE_ENV_LOG"
+[[ -n "${OP_FAKE_HOLDER_LOG:-}" ]] && print -r -- "holder=${OPGATE_HOLDER:-}" >> "$OP_FAKE_HOLDER_LOG"
 [[ -n "${OP_FAKE_AUTH_LOG:-}" ]] && print -r -- "${OP_SESSION:+SET}:${OP_SESSION_test:+SET}" >> "$OP_FAKE_AUTH_LOG"
 case "$1" in
     run)
@@ -924,6 +925,65 @@ t 'scope: reference' 'read:V/my item' "$(scope read 'op://V/my item/field?attrib
 t 'scope: reference without an item keys the whole command' 'read:op read op://V' "$(scope read op://V)"
 t 'scope: write' 'write:' "$(scope item delete x)"
 t 'scope: listing' 'list:' "$(scope vault list)"
+
+# --- opgate guard ----------------------------------------------------------
+# The same dialog and log for an op call that does not use the holder: an
+# agent that runs op itself, through a shim. "zsh" stands in for the agent;
+# the default list would match the agent that may be running this suite.
+export OPGATE_AGENTS=zsh
+gd() { local rc=0; zsh -c "source '$root/opgate.zsh'; opgate guard -- \"\$@\"" -- "$@" </dev/null 2>/dev/null || rc=$?; print -r -- "$rc" }
+rm -f "$work/confirm.answer"; before_asks="$(asks)"
+t 'guard: a direct read asks' "0 $(( before_asks + 1 ))" "$(gd item get g1 --vault V) $(asks)"
+[[ "$(tail -12 "$work/confirm.log")" == *"zsh (pid "*"This call reads:"*"V/g1"* ]] && t 'guard: dialog names agent and item' yes yes || t 'guard: dialog names agent and item' yes no
+t 'guard: nothing is remembered between calls' "0 $(( before_asks + 2 ))" "$(gd item get g1 --vault V) $(asks)"
+[[ "$(tail -1 "$work/audit.log")" == *$'\t'"allowed"$'\t'"zsh (pid "*", direct op"$'\t'* ]] && t 'guard: audit line marks a direct call' yes yes || t 'guard: audit line marks a direct call' yes no
+before_asks="$(asks)"
+t 'guard: no agent above passes' 0 "$(OPGATE_AGENTS=no-such-agent gd item get g1)"
+t 'guard: service-account call passes' 0 "$(OP_SERVICE_ACCOUNT_TOKEN=x gd item get g1)"
+t "guard: the holder's own op passes" 0 "$(OPGATE_HOLDER=1 gd item edit g1 a=b)"
+t 'guard: version passes' 0 "$(gd --version)"
+t 'guard: whoami passes' 0 "$(gd whoami)"
+t 'guard: a listing passes' 0 "$(gd item list)"
+t 'guard: write mode lets a read pass' 0 "$(OPGATE_CONFIRM=write gd item get g1)"
+t 'guard: off mode lets a write pass' 0 "$(OPGATE_CONFIRM=off gd item edit g1 a=b)"
+t 'guard: none of these asked' "$before_asks" "$(asks)"
+t 'guard: unknown command asks' "0 $(( before_asks + 1 ))" "$(gd vault create v2) $(asks)"
+[[ "$(tail -8 "$work/confirm.log")" == *"opgate does not know this command."* ]] && t 'guard: dialog marks an unknown command' yes yes || t 'guard: dialog marks an unknown command' yes no
+print -r -- 'X="op://vault-r/item r/field"' > "$work/guard.env"
+t 'guard: run asks' "0 $(( before_asks + 2 ))" "$(gd run --env-file="$work/guard.env" -- /usr/bin/true) $(asks)"
+[[ "$(tail -9 "$work/confirm.log")" == *"vault-r/item r"* ]] && t 'guard: run lists the file references' yes yes || t 'guard: run lists the file references' yes no
+GUARD_REF=op://vault-e/item-e/field gd run -- /usr/bin/true >/dev/null
+[[ "$(tail -9 "$work/confirm.log")" == *"vault-e/item-e"* ]] && t 'guard: run lists the environment references' yes yes || t 'guard: run lists the environment references' yes no
+gd inject >/dev/null
+[[ "$(tail -8 "$work/confirm.log")" == *"(Input on stdin is not shown.)"* ]] && t 'guard: inject from stdin says so' yes yes || t 'guard: inject from stdin says so' yes no
+print deny >| "$work/confirm.answer"
+t 'guard: denial returns 77' 77 "$(gd item get g2)"
+# The shim from the README, end to end: op runs after Allow, not after Deny.
+mkdir -p "$work/shimbin"
+cat > "$work/shimbin/op" <<SHIM
+#!/bin/sh
+real="$work/fakebin/op"
+if [ -z "\${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -z "\${OPGATE_HOLDER:-}" ]; then
+    zsh "$root/bin/opgate" guard -- "\$@"
+    [ \$? -eq 77 ] && exit 77
+fi
+exec "\$real" "\$@"
+SHIM
+chmod +x "$work/shimbin/op"
+before_ops="$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+holder_rc=0; "$work/shimbin/op" item get s1 </dev/null >/dev/null 2>&1 || holder_rc=$?
+t 'shim: denied call exits 77' 77 "$holder_rc"
+t 'shim: denied call never reaches op' "$before_ops" "$(wc -l < "$OP_FAKE_LOG" | tr -d ' ')"
+rm -f "$work/confirm.answer"
+t 'shim: allowed call runs op' item-ok "$("$work/shimbin/op" item get s1 </dev/null 2>/dev/null)"
+# Through the holder the shim must not ask a second time: the holder marks its op.
+export OP_FAKE_HOLDER_LOG="$work/holder-mark.log"
+before_asks="$(asks)"
+PATH="$work/shimbin:$PATH" og 'opgate op --profile approval -- item get s9 --vault V' >/dev/null
+t 'holder marks its own op call' 'holder=1' "$(tail -1 "$work/holder-mark.log")"
+t 'holder call through the shim asks once' "$(( before_asks + 1 ))" "$(asks)"
+og 'opgate flush --session'
+unset OPGATE_AGENTS OP_FAKE_HOLDER_LOG
 unset OP_FAKE_STDIN_LOG OP_FAKE_ENV_LOG OP_FAKE_RELAY OPGATE_TEST_SECRET OPGATE_APPROVAL_KEEPALIVE
 
 print

@@ -240,12 +240,42 @@ holder and its mode). The log is `~/.local/state/opgate/audit.log`
 (`$XDG_STATE_HOME` is honored), mode 0600. `OPGATE_AUDIT_LOG` sets another
 path; `off` disables it.
 
+#### An agent that runs `op` itself
+
+The holder sees only calls that go through opgate. For a bare `op` call,
+`opgate guard -- <op arguments>` shows the same dialog and writes the same
+log line, then exits 0 (run `op`) or 77 (denied). It never runs `op`. Put a
+shim named `op` before the real one on `PATH`:
+
+```sh
+#!/bin/sh
+real=/opt/homebrew/bin/op
+if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -z "${OPGATE_HOLDER:-}" ]; then
+    opgate guard -- "$@"
+    [ $? -eq 77 ] && exit 77
+fi
+exec "$real" "$@"
+```
+
+- The guard asks only when an agent is among the caller's ancestors.
+  `OPGATE_AGENTS` lists the process names (default `claude codex pi
+  opencode`). Your own shells pass silently, with no log line.
+- Service-account calls pass. So does the holder's own `op`, which the holder
+  has asked about already (`OPGATE_HOLDER`).
+- `op run` and `op inject` list the references in the arguments, in
+  `--env-file` and `--in-file` files, and (for `run`) in the environment. A
+  command opgate does not know asks in every mode but `off`.
+- Nothing is remembered between calls: there is no holder to keep it. Each
+  direct read asks, and 1Password asks for its own approval after that.
+- The shim blocks only on status 77. If `opgate` is missing or older than
+  0.7.0, `op` still runs.
+
 What this does not cover:
 
 - It is a visibility aid inside an approved session, not a boundary. The
   agent runs as you: it can start a holder with `OPGATE_CONFIRM=off`, or call
-  `op` itself. Either costs a fresh desktop-app approval, and a new holder
-  and its mode are in the log.
+  the real `op` by its full path, past any shim. Either costs a fresh
+  desktop-app approval, and a new holder and its mode are in the log.
 - Values served from opgate's caches never reach the holder. With the
   persistent tier on, a later session can use a profile with no dialog.
 - Service-account profiles and shells with a terminal on stdin do not use the
@@ -404,6 +434,7 @@ requests/day. With opgate's caching you will use a few dozen.
 opgate exec --profile <name> [--backend native|fnox] -- <command>
 opgate op --profile <name> -- <op arguments>
 opgate session --profile personal|work -- <command>
+opgate guard -- <op arguments>              ask before an agent runs op itself
 opgate invalidate                          invalidate local caches after a vault change
 opgate <profile> [--] <command> [args...]   run command with the profile's secrets
 opgate ls                                   profiles, source, cache state
@@ -424,7 +455,7 @@ and `ls` tells you a reference resolves without putting the value on a terminal.
 Sourcing the plugin also defines `op<profile>` functions (`opagents`,
 `oppersonal`, ...) for each profile — skipped silently if the name would
 shadow an existing command. Profile names `ls`, `list`, `read`, `approve`,
-`flush`, `init`, `keychain`, `exec`, `op`, `session`, `accounts`, `account`, `invalidate`, `help`, and
+`flush`, `init`, `keychain`, `exec`, `op`, `session`, `guard`, `accounts`, `account`, `invalidate`, `help`, and
 `version` are reserved.
 
 ## How the caching works
